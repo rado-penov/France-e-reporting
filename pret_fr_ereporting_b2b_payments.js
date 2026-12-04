@@ -10,6 +10,9 @@
  *   v1.1.0  (2026-11-18) - 'Today is' override re-added for testing (custscript_pret_today_is_vbb,
  *                          Date). When blank the real date is used, so production is unaffected;
  *                          leave it blank on live deployments.
+ *   v1.1.1  (2026-12-04) - File renamed from pret_fr_ereporting_b2bbills_report.js to
+ *                          pret_fr_ereporting_b2b_payments.js, alongside the new B2B bills
+ *                          transactions report (pret_fr_ereporting_b2b_bills.js). No code change.
  *
  * Builds a B2B Bills (Vendor Bill) Payments Report XML from saved search 'customsearch_pret_france_bills_b2b',
  * saves it to the File Cabinet and sends it via HTTPS API.
