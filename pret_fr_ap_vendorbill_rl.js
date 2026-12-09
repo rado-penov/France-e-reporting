@@ -39,6 +39,16 @@
  *                          after the item's native Vendor Code — so one vendor can map several
  *                          codes to the same item. Records are written by
  *                          pret_fr_ap_bill_vendorcode_learn_ue.js or by hand on the item.
+ *   v1.0.16 (2026-11-24) - Item set with synchronous sourcing, then the supplier's description,
+ *                          quantity and rate applied on top, so a matched item never replaces
+ *                          them with its own description / purchase price. An all-digit
+ *                          orderReference.id (e.g. "00430923") sets department 2702 on every item
+ *                          line; otherwise the line department is left blank.
+ *   v1.0.17 (2026-12-09) - Fix SSS_USAGE_LIMIT_EXCEEDED on long invoices: the vendor's Vendor
+ *                          Codes and Vendor Supplier Code records are loaded ONCE per bill (2
+ *                          paged searches) and every line is resolved in memory, instead of 2-4
+ *                          searches per line. Per-line diagnostic searches removed; remaining
+ *                          usage logged after the index load and after the lines are set.
  *
  * Inbound AP JSON -> Vendor Bill RESTlet. Accepts Basware "BUM" JSON (same vendor as the
  * outbound NetSuite -> Basware UBL webhook, opposite direction) and creates a Vendor Bill.
@@ -75,6 +85,11 @@
  *                                        code is written to VENDOR_CODE_COL for later mapping.
  *     3. line has none of the three   -> DEFAULT_ITEM_ID; VENDOR_CODE_COL left empty.
  *   buyersItem / standardItem / description are not used to find the item.
+ *   Whatever the item, the line keeps the supplier's description, quantity and rate: the item
+ *   is set first (synchronous sourcing) and the Basware values are applied after it.
+ * - Both paths: an all-digit orderReference.id (e.g. "00430923") sets department
+ *   CHARGING_DEPARTMENT_ID (2702) on every item line; letters/punctuation or no orderReference
+ *   leave the line department blank.
  * - Both paths: an orderReference.id that contains no 'PO' (so no 'POFR' either) is copied to
  *   the body memo — it is the supplier's own reference, not a Pret PO number.
  * - Both paths leave approval status to NetSuite's own routing default.
@@ -134,6 +149,10 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
     const VSC_ITEM   = 'custrecord_pret_vc_item';
     const VSC_VENDOR = 'custrecord_pret_vc_vendor';
     const VSC_CODE   = 'custrecord_pret_vc_supplier_code';
+
+    // Charging department set on EVERY item line when orderReference.id is an integer (digits
+    // only, leading zeros allowed, e.g. "00430923"). Otherwise the line department is left blank.
+    const CHARGING_DEPARTMENT_ID = '2702';
 
     // attachments[].type -> file-name suffix. Keys are lower-cased; lookup is case-insensitive.
     // The '_a' file also wins over '_i' for custbody_bill_document.
@@ -258,21 +277,31 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
                 return { success: false, bumId, message: 'No invoiceLines in payload' };
             }
 
+            // Line-level department: an all-digit orderReference (e.g. "00430923") is charged to
+            // CHARGING_DEPARTMENT_ID on every item line. Anything else (letters, punctuation,
+            // missing) leaves the line department untouched.
+            const lineDepartmentId = /^\d+$/.test(orderReference) ? CHARGING_DEPARTMENT_ID : null;
+            log.audit('AP BILL LINE DEPARTMENT',
+                `bumId: ${bumId} | orderReference: '${orderReference}' | `
+                + (lineDepartmentId ? `all digits -> department ${lineDepartmentId} on every line`
+                                    : 'not an integer or missing -> line department left blank'));
+
+            // Every code this vendor can map is loaded once here; lines resolve in memory.
+            const itemIndex = loadVendorItemIndex(vendorId, bumId);
+
             if (poId) {
-                applyInvoiceLinesToPoBill(bill, lines, vendorId, bumId);
+                applyInvoiceLinesToPoBill(bill, lines, vendorId, itemIndex, bumId, lineDepartmentId);
             } else {
                 for (const line of lines) {
-                    const { itemId, vendorCode, qty, price, itemDesc } = resolveInvoiceLine(line, vendorId, bumId);
+                    const resolved = resolveInvoiceLine(line, vendorId, itemIndex, bumId);
                     bill.selectNewLine({ sublistId: 'item' });
-                    bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'item',        value: itemId });
-                    bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'quantity',    value: qty });
-                    bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'rate',        value: price });
-                    if (itemDesc) bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'description', value: itemDesc });
-                    bill.setCurrentSublistValue({ sublistId: 'item', fieldId: VENDOR_CODE_COL, value: vendorCode });
+                    setLineItem(bill, resolved.itemId);
+                    setInvoiceLineValues(bill, resolved, lineDepartmentId, bumId, line.id);
                     bill.commitLine({ sublistId: 'item' });
                 }
             }
-            log.audit('AP BILL STEP 5 - LINES SET', `bumId: ${bumId} | lineCount: ${lines.length}`);
+            log.audit('AP BILL STEP 5 - LINES SET', `bumId: ${bumId} | lineCount: ${lines.length}`
+                + ` | remaining usage: ${runtime.getCurrentScript().getRemainingUsage()}`);
 
             try {
                 bill.setValue({
@@ -454,7 +483,7 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
     //   match     -> that item,       vendorCode ''
     //   no match  -> DEFAULT_ITEM_ID, vendorCode = sellersItem.id (kept on VENDOR_CODE_COL)
     //   no code   -> DEFAULT_ITEM_ID, vendorCode ''
-    function resolveInvoiceLine(line, vendorId, bumId) {
+    function resolveInvoiceLine(line, vendorId, itemIndex, bumId) {
         const qty   = (line.quantity && line.quantity.amount) || 1;
         const price = (line.price && line.price.amount) || 0;
         const item  = line.item || {};
@@ -463,15 +492,7 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
                       || item.name
                       || '';
 
-        log.audit('AP BILL ITEM RESOLVE - LINE INPUT',
-            `bumId: ${bumId} | line ${line.id || ''} | vendorId: ${vendorId}`
-            + ` | item.sellersItem: ${JSON.stringify(item.sellersItem)}`
-            + ` | item.name: ${JSON.stringify(item.name)} | item.id: ${JSON.stringify(item.id)}`);
-
         const candidates = getItemCodeCandidates(item);
-        log.audit('AP BILL ITEM RESOLVE - CANDIDATES',
-            `bumId: ${bumId} | line ${line.id || ''} | `
-            + (candidates.length ? candidates.map(c => `${c.source}='${c.code}'`).join(', ') : '(none)'));
 
         // A line with no code at all is normal (free-text suppliers) — generic item.
         if (!candidates.length) {
@@ -481,14 +502,16 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
             return { itemId: DEFAULT_ITEM_ID, vendorCode: '', qty, price, itemDesc };
         }
 
+        // In-memory lookups against the index loaded once per bill (loadVendorItemIndex).
         for (const c of candidates) {
-            const itemId = findItemByVendorCode(vendorId, c.code, bumId);
+            const key = c.code.toLowerCase();
+            const itemId = itemIndex.byVendorCode[key];
             if (itemId) {
                 log.audit('AP BILL ITEM BY VENDOR CODE',
                     `bumId: ${bumId} | line ${line.id || ''}: vendor code ${c.code} (from item.${c.source}) -> item ${itemId}`);
                 return { itemId, vendorCode: '', qty, price, itemDesc };
             }
-            const mappedItemId = findItemBySupplierCodeRecord(vendorId, c.code, bumId);
+            const mappedItemId = itemIndex.bySupplierCode[key];
             if (mappedItemId) {
                 log.audit('AP BILL ITEM BY SUPPLIER CODE RECORD',
                     `bumId: ${bumId} | line ${line.id || ''}: supplier code ${c.code} (from item.${c.source})`
@@ -497,11 +520,8 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
             }
         }
 
-        // Nothing matched: one diagnostic pass for the whole line, then generic item. The code
-        // kept on VENDOR_CODE_COL is the highest-priority candidate (sellersItem.id > name > id).
-        logItemSearchDiagnostics(vendorId, candidates.map(c => c.code),
-            `bumId: ${bumId} | line ${line.id || ''} | vendorId: ${vendorId}`);
-
+        // Nothing matched: generic item. The code kept on VENDOR_CODE_COL is the
+        // highest-priority candidate (sellersItem.id > name > id).
         const keptCode = candidates[0].code;
         log.audit('AP BILL ITEM GENERIC',
             `bumId: ${bumId} | line ${line.id || ''}: none of [${candidates.map(c => c.code).join(', ')}] is on vendor`
@@ -538,12 +558,13 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
     // item that isn't on the PO — see below). An invoice line with no matching/in-range
     // orderLineReference is appended as a new, unlinked line with the resolved item. Any PO
     // line Basware never billed against is removed.
-    function applyInvoiceLinesToPoBill(bill, lines, vendorId, bumId) {
+    function applyInvoiceLinesToPoBill(bill, lines, vendorId, itemIndex, bumId, lineDepartmentId) {
         const poLineCount = bill.getLineCount({ sublistId: 'item' });
         const matchedIndices = new Set();
 
         for (const line of lines) {
-            const { itemId, vendorCode, qty, price, itemDesc } = resolveInvoiceLine(line, vendorId, bumId);
+            const resolved = resolveInvoiceLine(line, vendorId, itemIndex, bumId);
+            const itemId = resolved.itemId;
             const lineNumber = getOrderLineNumber(line);
             const targetIndex = (lineNumber && lineNumber <= poLineCount) ? lineNumber - 1 : null;
 
@@ -569,13 +590,10 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
                     `bumId: ${bumId} | invoice line ${line.id || ''} has no usable orderLineReference against PO`
                     + ` (PO has ${poLineCount} line(s)) — adding as a new unlinked line`);
                 bill.selectNewLine({ sublistId: 'item' });
-                bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'item', value: itemId });
+                setLineItem(bill, itemId);
             }
 
-            bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'quantity',    value: qty });
-            bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'rate',        value: price });
-            if (itemDesc) bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'description', value: itemDesc });
-            bill.setCurrentSublistValue({ sublistId: 'item', fieldId: VENDOR_CODE_COL, value: vendorCode });
+            setInvoiceLineValues(bill, resolved, lineDepartmentId, bumId, line.id);
             bill.commitLine({ sublistId: 'item' });
         }
 
@@ -583,6 +601,34 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
         for (let i = poLineCount - 1; i >= 0; i--) {
             if (!matchedIndices.has(i)) bill.removeLine({ sublistId: 'item', line: i });
         }
+    }
+
+    // Sets the item on the current line with SYNCHRONOUS sourcing. Without forceSyncSourcing,
+    // NetSuite may finish sourcing the item's own description / purchase price after the
+    // Basware values below have been set and overwrite them.
+    function setLineItem(bill, itemId) {
+        bill.setCurrentSublistValue({ sublistId: 'item', fieldId: 'item', value: itemId, forceSyncSourcing: true });
+    }
+
+    // Applies the Basware values to the current line — always AFTER the item, so they win over
+    // anything the item sourced: description, quantity and rate exactly as sent by the supplier,
+    // the unmapped vendor code (or blank), and the charging department when there is one.
+    // Shared by the standalone and PO-matched paths.
+    function setInvoiceLineValues(bill, resolved, lineDepartmentId, bumId, lineRef) {
+        const { vendorCode, qty, price, itemDesc } = resolved;
+        const set = (fieldId, value) => bill.setCurrentSublistValue({ sublistId: 'item', fieldId, value });
+
+        set('quantity', qty);
+        set('rate', price);
+        if (itemDesc) set('description', itemDesc);
+        set(VENDOR_CODE_COL, vendorCode);
+        if (lineDepartmentId) set('department', lineDepartmentId);
+
+        const get = fieldId => bill.getCurrentSublistValue({ sublistId: 'item', fieldId });
+        log.audit('AP BILL LINE VALUES',
+            `bumId: ${bumId} | line ${lineRef || ''} | item: ${get('item')} | description: '${get('description')}'`
+            + ` | quantity: ${get('quantity')} | rate: ${get('rate')} | amount: ${get('amount')}`
+            + ` | department: ${get('department') || '(blank)'} | vendorCode: '${vendorCode || ''}'`);
     }
 
     // ── Supplier PDFs: download every attachment and file in the File Cabinet ─
@@ -1036,89 +1082,68 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
     }
 
     // ── Item resolution ──────────────────────────────────────────────────────
-    // Finds the active item whose Vendors sublist has a row for THIS vendor with this Vendor
-    // Code — the same data as the Vendor record's Financial > Items subtab. The item search
-    // returns one row per item-vendor pair; vendor and code are re-checked on each row so a
-    // code that belongs to another vendor of the same item can never match.
-    // Returns the item internal ID, or null.
-    function findItemByVendorCode(vendorId, vendorCode, bumId) {
-        const tag = `bumId: ${bumId} | vendorId: ${vendorId} (${typeof vendorId}) | vendorCode: '${vendorCode}'`;
-        log.audit('AP BILL ITEM SEARCH 1 - START', `${tag} | codeLength: ${String(vendorCode || '').length}`);
+    // Loads, ONCE per bill, every code that can map to an item for this vendor:
+    //   byVendorCode  — the item's native Vendors sublist (Vendor Code), i.e. the Vendor record's
+    //                   Financial > Items subtab. Active items only; vendor re-checked per row so
+    //                   a code that belongs to another vendor of the same item never matches.
+    //   bySupplierCode — active Vendor Supplier Code records (VSC_RECORD) for this vendor whose
+    //                   item is active; oldest record wins when a code is mapped twice.
+    // Keys are trimmed + lower-cased codes, values item internal IDs. Lines are then resolved in
+    // memory, so the search cost is fixed (2 paged searches) however many lines the invoice has —
+    // the previous per-line searches (~40 units per unmatched line) ran a 100+ line invoice
+    // into SSS_USAGE_LIMIT_EXCEEDED (2026-12-09).
+    // Non-fatal per source: a failed search is logged and that source treated as empty, so lines
+    // fall back to the generic item instead of failing the bill.
+    function loadVendorItemIndex(vendorId, bumId) {
+        const tag = `bumId: ${bumId} | vendorId: ${vendorId}`;
+        const index = { byVendorCode: {}, bySupplierCode: {}, vendorCodeCount: 0, supplierCodeCount: 0 };
+        if (!vendorId) return index;
 
-        if (!vendorId || !vendorCode) {
-            log.audit('AP BILL ITEM SEARCH - SKIPPED', `${tag} | vendorId or vendorCode is empty`);
-            return null;
-        }
+        const addCode = (map, code, itemId, source) => {
+            const key = String(code || '').trim().toLowerCase();
+            if (!key || !itemId) return false;
+            if (map[key] && String(map[key]) !== String(itemId)) {
+                log.audit('AP BILL ITEM CODE AMBIGUOUS',
+                    `${tag} | ${source} '${code}' is on items [${map[key]}, ${itemId}] — using ${map[key]}`);
+                return false;
+            }
+            if (map[key]) return false;
+            map[key] = String(itemId);
+            return true;
+        };
 
-        const filters = [
-            ['othervendor', 'anyof', vendorId], 'and',
-            ['vendorcode', 'is', vendorCode], 'and',
-            ['isinactive', 'is', 'F']
-        ];
-        log.audit('AP BILL ITEM SEARCH 2 - FILTERS', `${tag} | filters: ${JSON.stringify(filters)}`);
+        const eachRow = (searchObj, fn) => {
+            const paged = searchObj.runPaged({ pageSize: 1000 });
+            paged.pageRanges.forEach(range => paged.fetch({ index: range.index }).data.forEach(fn));
+        };
 
-        let results;
         try {
-            results = search.create({
+            eachRow(search.create({
                 type: search.Type.ITEM,
-                filters,
-                columns: ['internalid', 'itemid', 'othervendor', 'vendorcode']
-            }).run().getRange({ start: 0, end: 20 });
-        } catch (e) {
-            log.error('AP BILL ITEM SEARCH FAILED', `${tag} | ${e.name}: ${e.message}\n${e.stack}`);
-            throw e;
-        }
-
-        log.audit('AP BILL ITEM SEARCH 3 - RAW RESULTS', `${tag} | rowCount: ${results.length}`
-            + (results.length ? ' | rows: ' + results.map(r =>
-                `{internalid: ${r.getValue('internalid')}, itemid: ${r.getValue('itemid')},`
-                + ` othervendor: ${r.getValue('othervendor')} (${r.getText('othervendor')}),`
-                + ` vendorcode: '${r.getValue('vendorcode')}'}`).join(' ; ') : ''));
-
-        const wanted = vendorCode.toLowerCase();
-        const itemIds = results
-            .filter(r => {
-                const vendorOk = String(r.getValue('othervendor')) === String(vendorId);
-                const codeOk = String(r.getValue('vendorcode') || '').trim().toLowerCase() === wanted;
-                if (!vendorOk || !codeOk) {
-                    log.audit('AP BILL ITEM SEARCH - ROW REJECTED',
-                        `${tag} | item ${r.getValue('internalid')} | vendorOk: ${vendorOk}`
-                        + ` (row vendor '${r.getValue('othervendor')}') | codeOk: ${codeOk}`
-                        + ` (row code '${r.getValue('vendorcode')}')`);
+                filters: [
+                    ['othervendor', 'anyof', vendorId], 'and',
+                    ['isinactive', 'is', 'F']
+                ],
+                columns: [
+                    search.createColumn({ name: 'internalid', sort: search.Sort.ASC }),
+                    'othervendor',
+                    'vendorcode'
+                ]
+            }), r => {
+                if (String(r.getValue('othervendor')) !== String(vendorId)) return;
+                if (addCode(index.byVendorCode, r.getValue('vendorcode'), r.getValue('internalid'), 'vendor code')) {
+                    index.vendorCodeCount++;
                 }
-                return vendorOk && codeOk;
-            })
-            .map(r => r.getValue('internalid'))
-            .filter((v, i, arr) => arr.indexOf(v) === i);
-
-        log.audit('AP BILL ITEM SEARCH 4 - FILTERED', `${tag} | matching itemIds: [${itemIds.join(', ')}]`);
-
-        if (itemIds.length > 1) {
-            log.audit('AP BILL ITEM VENDOR CODE AMBIGUOUS',
-                `bumId: ${bumId} | vendor ${vendorId} has vendor code ${vendorCode} on items`
-                + ` [${itemIds.join(', ')}] — using ${itemIds[0]}`);
+            });
+        } catch (e) {
+            log.error('AP BILL ITEM INDEX - VENDOR CODES FAILED', `${tag} | ${e.name}: ${e.message}`);
         }
 
-        return itemIds.length ? itemIds[0] : null;
-    }
-
-    // Second lookup: an ACTIVE Vendor Supplier Code record for THIS vendor + code whose item is
-    // active. Code re-checked case-insensitively; oldest record wins if several match (the
-    // learning UE never creates a second one). Non-fatal: a search failure (e.g. the role lacks
-    // permission on the record) is logged and treated as "no match", so the line falls back to
-    // the generic item instead of failing the bill.
-    // Returns the item internal ID, or null.
-    function findItemBySupplierCodeRecord(vendorId, vendorCode, bumId) {
-        const tag = `bumId: ${bumId} | vendorId: ${vendorId} | supplierCode: '${vendorCode}'`;
-        if (!vendorId || !vendorCode) return null;
-
-        let results;
         try {
-            results = search.create({
+            eachRow(search.create({
                 type: VSC_RECORD,
                 filters: [
                     [VSC_VENDOR, 'anyof', vendorId], 'and',
-                    [VSC_CODE, 'is', vendorCode], 'and',
                     ['isinactive', 'is', 'F'], 'and',
                     [`${VSC_ITEM}.isinactive`, 'is', 'F']
                 ],
@@ -1127,67 +1152,19 @@ define(['N/record', 'N/search', 'N/log', 'N/https', 'N/file', 'N/runtime'],
                     VSC_ITEM,
                     VSC_CODE
                 ]
-            }).run().getRange({ start: 0, end: 20 });
-        } catch (e) {
-            log.error('AP BILL SUPPLIER CODE SEARCH FAILED', `${tag} | ${e.name}: ${e.message}`);
-            return null;
-        }
-
-        const wanted = vendorCode.toLowerCase();
-        const itemIds = results
-            .filter(r => String(r.getValue(VSC_CODE) || '').trim().toLowerCase() === wanted)
-            .map(r => String(r.getValue(VSC_ITEM) || ''))
-            .filter((v, i, arr) => v && arr.indexOf(v) === i);
-
-        log.audit('AP BILL SUPPLIER CODE SEARCH', `${tag} | rowCount: ${results.length} | matching itemIds: [${itemIds.join(', ')}]`);
-
-        if (itemIds.length > 1) {
-            log.audit('AP BILL SUPPLIER CODE AMBIGUOUS',
-                `${tag} | mapped to items [${itemIds.join(', ')}] — using ${itemIds[0]} (oldest record)`);
-        }
-        return itemIds.length ? itemIds[0] : null;
-    }
-
-    // Diagnostics only, run once per line when NO candidate code matched — never changes the
-    // outcome. Two searches regardless of how many codes were tried:
-    //   A. the codes alone (any vendor, active or not): on a different vendor / inactive item?
-    //   B. the vendor alone: which Vendor Codes does NetSuite actually hold for this vendor?
-    function logItemSearchDiagnostics(vendorId, vendorCodes, tag) {
-        tag = `${tag} | codes tried: [${vendorCodes.join(', ')}]`;
-        try {
-            const codeFilters = [];
-            vendorCodes.forEach((code, i) => {
-                if (i) codeFilters.push('or');
-                codeFilters.push(['vendorcode', 'is', code]);
+            }), r => {
+                if (addCode(index.bySupplierCode, r.getValue(VSC_CODE), r.getValue(VSC_ITEM), 'supplier code')) {
+                    index.supplierCodeCount++;
+                }
             });
-            const byCode = search.create({
-                type: search.Type.ITEM,
-                filters: codeFilters,
-                columns: ['internalid', 'itemid', 'isinactive', 'othervendor', 'vendorcode']
-            }).run().getRange({ start: 0, end: 20 });
-            log.audit('AP BILL ITEM SEARCH DIAG A - CODE ANY VENDOR', `${tag} | rowCount: ${byCode.length}`
-                + (byCode.length ? ' | rows: ' + byCode.map(r =>
-                    `{internalid: ${r.getValue('internalid')}, itemid: ${r.getValue('itemid')},`
-                    + ` inactive: ${r.getValue('isinactive')}, othervendor: ${r.getValue('othervendor')}`
-                    + ` (${r.getText('othervendor')}), vendorcode: '${r.getValue('vendorcode')}'}`).join(' ; ') : ''));
         } catch (e) {
-            log.error('AP BILL ITEM SEARCH DIAG A FAILED', `${tag} | ${e.name}: ${e.message}`);
+            log.error('AP BILL ITEM INDEX - SUPPLIER CODES FAILED', `${tag} | ${e.name}: ${e.message}`);
         }
 
-        try {
-            const byVendor = search.create({
-                type: search.Type.ITEM,
-                filters: [['othervendor', 'anyof', vendorId]],
-                columns: ['internalid', 'itemid', 'isinactive', 'othervendor', 'vendorcode']
-            }).run().getRange({ start: 0, end: 50 });
-            log.audit('AP BILL ITEM SEARCH DIAG B - VENDOR ITEMS', `${tag} | rowCount (max 50): ${byVendor.length}`
-                + (byVendor.length ? ' | rows: ' + byVendor.map(r =>
-                    `{internalid: ${r.getValue('internalid')}, itemid: ${r.getValue('itemid')},`
-                    + ` inactive: ${r.getValue('isinactive')}, othervendor: ${r.getValue('othervendor')},`
-                    + ` vendorcode: '${r.getValue('vendorcode')}'}`).join(' ; ') : ''));
-        } catch (e) {
-            log.error('AP BILL ITEM SEARCH DIAG B FAILED', `${tag} | ${e.name}: ${e.message}`);
-        }
+        log.audit('AP BILL ITEM INDEX LOADED',
+            `${tag} | vendor codes: ${index.vendorCodeCount} | supplier code records: ${index.supplierCodeCount}`
+            + ` | remaining usage: ${runtime.getCurrentScript().getRemainingUsage()}`);
+        return index;
     }
 
     return { post };
