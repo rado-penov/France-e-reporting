@@ -11,6 +11,11 @@
  *   v1.1.0  (2026-11-18) - 'Today is' override re-added for testing (custscript_pret_today_is_b2b,
  *                          Date). When blank the real date is used, so production is unaffected;
  *                          leave it blank on live deployments.
+ *   v1.1.1  (2026-12-18) - Output file renamed to {YYMMDD}_AR_B2B_Payments_RPT_{HHMM}.xml.
+ *   v1.2.0  (2026-12-18) - Search is now invoice-based: the reporting window is applied to the
+ *                          PaymentDate column in the script (no trandate filter, which would be
+ *                          the invoice date). ReportPeriod spans the accounting periods of the
+ *                          invoices reported (earliest StartDate - latest EndDate).
  *
  * Builds a B2B Payments Report XML from saved search 'customsearch_pret_france_payments_b2b',
  * saves it to the File Cabinet and sends it via HTTPS API.
@@ -19,28 +24,32 @@
  * scheduled-script recurrence UI cannot express "1st/11th/21st" directly, deploy this with a
  * Daily recurrence and let the script itself skip any day that isn't 1, 11 or 21 (see resolveWindow).
  *
- * Reporting window (based on "today"):
- *   today = 11  → trandate between the 1st  and the 10th of the current month (inclusive)
- *   today = 21  → trandate between the 11th and the 20th of the current month (inclusive)
- *   today = 1   → trandate between the 21st of the previous month and today, EXCLUDING today
- *                 (i.e. up to and including the last day of the previous month)
+ * Reporting window (based on "today"), applied to the invoice's PAYMENT date:
+ *   today = 11  → invoices paid between the 1st  and the 10th of the current month (inclusive)
+ *   today = 21  → invoices paid between the 11th and the 20th of the current month (inclusive)
+ *   today = 1   → invoices paid between the 21st of the previous month and the last day of the
+ *                 previous month (inclusive; today excluded)
  *   any other day → script exits without generating a report
  *
- * The saved search itself has no date filter — the trandate window filter added at runtime here
- * is the sole date restriction applied to the results.
+ * The saved search is invoice-based and returns invoices paid within the last two months. The
+ * script keeps only the rows whose PaymentDate falls inside the window (filtered in code, so the
+ * search's payment-date field does not need to be known here). No trandate filter is added: on an
+ * invoice search trandate is the invoice date, not the payment date.
  *
  * Saved search columns expected (matched by custom label, not internal field ID):
- *   StartDate     — Accounting Period : Start Date (grouped)  → ReportPeriod/StartDate
- *   EndDate       — Accounting Period : End Date   (grouped)  → ReportPeriod/EndDate
- *   InvoiceID     — Invoice Document Number (grouped)         → PaymentsReport/Invoice/InvoiceID
- *   IssueDate     — Invoice Date (grouped)                    → PaymentsReport/Invoice/IssueDate
- *   PaymentDate   — Date (grouped)                            → PaymentsReport/Invoice/Payment/Date
- *   TaxItem       — Tax Item (grouped, not used in the output XML)
- *   TaxRate       — Tax Item : Rate (grouped)                 → SubTotals/TaxPercent
- *   CurrencyCode  — Currency (grouped)                        → SubTotals/CurrencyCode
+ *   StartDate     — Invoice Accounting Period : Start Date    → ReportPeriod/StartDate (earliest)
+ *   EndDate       — Invoice Accounting Period : End Date      → ReportPeriod/EndDate   (latest)
+ *   InvoiceID     — Invoice Document Number                   → PaymentsReport/Invoice/InvoiceID
+ *   IssueDate     — Invoice Date                              → PaymentsReport/Invoice/IssueDate
+ *   PaymentDate   — Payment Date                              → PaymentsReport/Invoice/Payment/Date
+ *   TaxRate       — Tax Item : Rate                           → SubTotals/TaxPercent
+ *   CurrencyCode  — Currency                                  → SubTotals/CurrencyCode
  *   Amount        — Amount (summed)                           → SubTotals/Amount
+ *   (Other columns, e.g. DueDate, Customer, Billing Country, are ignored.)
  *
- * Each search result row maps 1:1 to one <Invoice> element (with a single nested <Payment>).
+ * Rows are grouped per (InvoiceID, PaymentDate) into one <Invoice>/<Payment>, with one <SubTotals>
+ * per tax rate. ReportPeriod runs from the earliest StartDate to the latest EndDate among the
+ * invoices reported, i.e. it covers the accounting periods of those invoices.
  *
  * Sender and Issuer blocks use fixed values: Sender is the Basware PDP, Issuer is Pret (France) SAS.
  *
@@ -89,11 +98,16 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
             }
             log.audit('B2B PAYMENTS REPORT WINDOW', `Today: ${fmtYYYYMMDD(today)} | Window: ${fmtYYYYMMDD(window.start)} - ${fmtYYYYMMDD(window.end)}`);
 
-            log.audit('B2B PAYMENTS REPORT SEARCH START', `Search: ${SEARCH_ID} | Filter trandate within: ${toFilterDate(window.start)} - ${toFilterDate(window.end)}`);
-            const payments = runSearch(window);
-            log.audit('B2B PAYMENTS REPORT SEARCH RESULTS', `Rows returned: ${payments.length}`);
+            log.audit('B2B PAYMENTS REPORT SEARCH START', `Search: ${SEARCH_ID}`);
+            const allRows = runSearch();
+            // YYYYMMDD strings compare correctly as text.
+            const windowStart = fmtYYYYMMDD(window.start);
+            const windowEnd   = fmtYYYYMMDD(window.end);
+            const payments = allRows.filter(p => p.date >= windowStart && p.date <= windowEnd);
+            const noDate = allRows.filter(p => !p.date).length;
+            log.audit('B2B PAYMENTS REPORT SEARCH RESULTS', `Rows returned: ${allRows.length} | Paid within ${windowStart} - ${windowEnd}: ${payments.length} | Rows without PaymentDate: ${noDate}`);
             if (payments.length === 0) {
-                log.audit('B2B PAYMENTS REPORT SKIPPED', `No results for window ${fmtYYYYMMDD(window.start)} - ${fmtYYYYMMDD(window.end)}`);
+                log.audit('B2B PAYMENTS REPORT SKIPPED', `No invoices paid within ${windowStart} - ${windowEnd}`);
                 return;
             }
             payments.forEach((p, i) => log.debug('B2B PAYMENTS REPORT ROW', `#${i + 1} | Invoice: ${p.invoiceId} | IssueDate: ${p.issueDate} | Date: ${p.date} | TaxPercent: ${p.taxPercent} | Currency: ${p.currencyCode} | Amount: ${p.amount}`));
@@ -108,7 +122,7 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
             const xml = buildReportXml(rptId, invoices, nowStamp);
             log.debug('B2B PAYMENTS REPORT XML BUILT', `Length: ${xml.length} chars`);
 
-            const fileName = `${nowStamp.slice(2, 8)}_B2BPaymentsReport_RPT_${nowStamp.slice(-4)}.xml`;
+            const fileName = `${nowStamp.slice(2, 8)}_AR_B2B_Payments_RPT_${nowStamp.slice(-4)}.xml`;
             log.audit('B2B PAYMENTS REPORT FILE SAVING', `File: ${fileName} | Folder: ${folderId}`);
             const xmlFile = file.create({
                 name:     fileName,
@@ -179,10 +193,6 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
         return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
     }
 
-    function toFilterDate(d) {
-        return format.format({ value: d, type: format.Type.DATE });
-    }
-
     // Saved-search date columns come back as text in the user's NetSuite date format —
     // parse with N/format (locale-aware) then re-render as YYYYMMDD.
     function searchDateToYYYYMMDD(str) {
@@ -199,13 +209,8 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
     }
 
     // ── saved search ─────────────────────────────────────────────────────────
-    function runSearch(window) {
+    function runSearch() {
         const loadedSearch = search.load({ id: SEARCH_ID });
-        loadedSearch.filters.push(search.createFilter({
-            name:     'trandate',
-            operator: search.Operator.WITHIN,
-            values:   [toFilterDate(window.start), toFilterDate(window.end)]
-        }));
 
         const labelMap = {};
         loadedSearch.columns.forEach(col => { if (col.label) labelMap[col.label] = col; });
@@ -312,7 +317,12 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
 
     // ── Report XML builder ───────────────────────────────────────────────────
     function buildReportXml(rptId, invoices, nowStamp) {
-        const first = invoices[0];
+        // ReportPeriod covers the accounting periods of the invoices reported:
+        // earliest period start to latest period end (YYYYMMDD strings sort as text).
+        const starts = invoices.map(i => i.reportStartDate).filter(Boolean).sort();
+        const ends   = invoices.map(i => i.reportEndDate).filter(Boolean).sort();
+        const periodStart = starts[0] || '';
+        const periodEnd   = ends[ends.length - 1] || '';
 
         let invoicesXml = '';
         invoices.forEach(inv => {
@@ -365,8 +375,8 @@ define(['N/search', 'N/file', 'N/https', 'N/runtime', 'N/format', 'N/log'],
 
     <PaymentsReport>
         <ReportPeriod>
-            <StartDate>${first.reportStartDate}</StartDate>
-            <EndDate>${first.reportEndDate}</EndDate>
+            <StartDate>${periodStart}</StartDate>
+            <EndDate>${periodEnd}</EndDate>
         </ReportPeriod>${invoicesXml}
     </PaymentsReport>
 </Report>`;
